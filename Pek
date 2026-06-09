@@ -1,0 +1,791 @@
+-- ╔══════════════════════════════════════════╗
+-- ║     ESP + AIMLOCK — Seu Jogo             ║
+-- ║  LocalScript › StarterPlayerScripts      ║
+-- ╚══════════════════════════════════════════╝
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService     = game:GetService("TweenService")
+local Camera           = workspace.CurrentCamera
+local LocalPlayer      = Players.LocalPlayer
+local PlayerGui        = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ══════════════════════════════
+--  CONFIG
+-- ══════════════════════════════
+local Cfg = {
+    ESP         = false,
+    HealthBar   = true,
+    Hitbox      = false,
+    HitboxSize  = 0.1,
+    HitboxShape = "Square",
+    Parts       = { Head=true, Neck=true, Chest=true, Shoulder=false },
+    TeamCheck   = true,
+    Allies      = {},
+    Enemies     = {},
+    GreenColor  = Color3.fromRGB(0, 255, 80),
+    RedColor    = Color3.fromRGB(255, 50, 50),
+    Aim         = false,
+    AimSmooth   = 0.15,
+    AimPart     = "Head",
+    AimFOV      = 150,
+    AimTarget   = nil,
+}
+
+-- ══════════════════════════════
+--  TEAM CHECK  (25 studs)
+-- ══════════════════════════════
+local ALLY_RADIUS = 25
+
+local function ClassifyAll(myRoot)
+    Cfg.Allies  = {}
+    Cfg.Enemies = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LocalPlayer then continue end
+        local c = p.Character
+        local r = c and c:FindFirstChild("HumanoidRootPart")
+        if r then
+            if (r.Position - myRoot.Position).Magnitude <= ALLY_RADIUS then
+                Cfg.Allies[p.UserId] = true
+            else
+                Cfg.Enemies[p.UserId] = true
+            end
+        else
+            Cfg.Enemies[p.UserId] = true
+        end
+    end
+end
+
+local function OnSpawn(char)
+    Cfg.AimTarget = nil
+    local myRoot = char:WaitForChild("HumanoidRootPart", 5)
+    if not myRoot then return end
+    ClassifyAll(myRoot)
+    local t = 0
+    while t < 3 do
+        task.wait(0.3); t = t + 0.3
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p == LocalPlayer or Cfg.Allies[p.UserId] then continue end
+            local c = p.Character
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            if not myRoot.Parent then break end
+            if r then
+                if (r.Position - myRoot.Position).Magnitude <= ALLY_RADIUS then
+                    Cfg.Allies[p.UserId]  = true
+                    Cfg.Enemies[p.UserId] = nil
+                else
+                    Cfg.Enemies[p.UserId] = true
+                end
+            end
+        end
+    end
+end
+
+LocalPlayer.CharacterAdded:Connect(function(c) task.spawn(OnSpawn, c) end)
+if LocalPlayer.Character then task.spawn(OnSpawn, LocalPlayer.Character) end
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        for uid in pairs(Cfg.Allies)  do if not Players:GetPlayerByUserId(uid) then Cfg.Allies[uid]  = nil end end
+        for uid in pairs(Cfg.Enemies) do if not Players:GetPlayerByUserId(uid) then Cfg.Enemies[uid] = nil end end
+    end
+end)
+
+Players.PlayerRemoving:Connect(function(p)
+    Cfg.Allies[p.UserId] = nil; Cfg.Enemies[p.UserId] = nil
+    if Cfg.AimTarget == p then Cfg.AimTarget = nil end
+end)
+
+local function IsEnemy(p)
+    if not Cfg.TeamCheck then return true end
+    return Cfg.Enemies[p.UserId] == true
+end
+
+-- ══════════════════════════════
+--  BOX 2D
+-- ══════════════════════════════
+local BOX_PARTS = {"HumanoidRootPart","Head","UpperTorso","LowerTorso","Torso"}
+
+local function GetBox2D(char)
+    local x1,y1,x2,y2 = math.huge,math.huge,-math.huge,-math.huge
+    local hit = false
+    for _,name in ipairs(BOX_PARTS) do
+        local p = char:FindFirstChild(name)
+        if not p or not p:IsA("BasePart") then continue end
+        local cf, h = p.CFrame, p.Size * 0.5
+        for sx=-1,1,2 do for sy=-1,1,2 do for sz=-1,1,2 do
+            local s, on = Camera:WorldToViewportPoint(
+                cf:PointToWorldSpace(Vector3.new(h.X*sx, h.Y*sy, h.Z*sz)))
+            if on then
+                hit = true
+                if s.X < x1 then x1=s.X end; if s.Y < y1 then y1=s.Y end
+                if s.X > x2 then x2=s.X end; if s.Y > y2 then y2=s.Y end
+            end
+        end end end
+    end
+    if not hit then return nil end
+    return x1, y1, x2, y2
+end
+
+local function OnScreen(pos)
+    local _, on = Camera:WorldToViewportPoint(pos)
+    return on
+end
+
+-- ══════════════════════════════
+--  HITBOX
+-- ══════════════════════════════
+local OrigSizes = {}
+
+local function ApplyHitbox(char)
+    local s = Cfg.HitboxSize
+    local expand = {}
+    if Cfg.Parts.Chest   then expand.UpperTorso=1; expand.LowerTorso=1; expand.HumanoidRootPart=1 end
+    if Cfg.Parts.Head    then expand.Head    = expand.Head or 1.0 end
+    if Cfg.Parts.Neck    then expand.Head    = 1.3 end
+    if Cfg.Parts.Shoulder then
+        expand.RightUpperArm = 1.0
+        expand.LeftUpperArm  = 1.0
+        -- R6
+        expand["Right Arm"] = 1.0
+        expand["Left Arm"]  = 1.0
+    end
+    for name, fac in pairs(expand) do
+        local p = char:FindFirstChild(name)
+        if not p or not p:IsA("BasePart") then continue end
+        if not OrigSizes[p] then OrigSizes[p] = p.Size end
+        local o = OrigSizes[p]
+        if Cfg.HitboxShape == "Round" then
+            local m = math.max(o.X,o.Y,o.Z) * (1 + s*fac)
+            p.Size = Vector3.new(m,m,m)
+        else
+            p.Size = o * (1 + s*fac)
+        end
+    end
+end
+
+local function ResetHitbox(char)
+    for p,o in pairs(OrigSizes) do if p and p.Parent then p.Size = o end end
+    OrigSizes = {}
+end
+
+-- ══════════════════════════════
+--  ESP OBJECTS
+-- ══════════════════════════════
+local hasDrawing = typeof(Drawing) ~= "nil"
+local ESPO = {}
+
+local function MakeESP(player)
+    if ESPO[player] then return end
+    local o = {}
+    if hasDrawing then
+        o.L = {}
+        for i = 1,4 do
+            local l = Drawing.new("Line")
+            l.Thickness = 1.5; l.Visible = false; o.L[i] = l
+        end
+        -- nome + distância
+        o.T = Drawing.new("Text")
+        o.T.Size = 12; o.T.Center = true; o.T.Outline = true; o.T.Visible = false
+        -- healthbar: fundo (cinza) + fill (verde→vermelho)
+        o.HBbg = Drawing.new("Square")
+        o.HBbg.Filled = true; o.HBbg.Color = Color3.fromRGB(30,30,30)
+        o.HBbg.Transparency = 0.4; o.HBbg.Visible = false
+        o.HBfill = Drawing.new("Square")
+        o.HBfill.Filled = true; o.HBfill.Visible = false
+    else
+        local bb = Instance.new("BillboardGui")
+        bb.Name = "ESPBB_"..player.UserId; bb.AlwaysOnTop = true
+        bb.Size = UDim2.new(0,60,0,80); bb.Parent = PlayerGui
+        local fr = Instance.new("Frame", bb)
+        fr.Size = UDim2.new(1,0,1,0); fr.BackgroundTransparency = 1; fr.BorderSizePixel = 2
+        local lb = Instance.new("TextLabel", bb)
+        lb.Size = UDim2.new(1,0,0,12); lb.Position = UDim2.new(0,0,0,-14)
+        lb.BackgroundTransparency = 1; lb.TextColor3 = Color3.new(1,1,1)
+        lb.TextStrokeTransparency = 0; lb.Font = Enum.Font.GothamBold
+        lb.TextSize = 11; lb.Text = player.Name
+        -- healthbar billboard
+        local hbFrame = Instance.new("Frame", bb)
+        hbFrame.Size = UDim2.new(0,4,1,0); hbFrame.Position = UDim2.new(0,-8,0,0)
+        hbFrame.BackgroundColor3 = Color3.fromRGB(30,30,30); hbFrame.BorderSizePixel = 0
+        local hbFill = Instance.new("Frame", hbFrame)
+        hbFill.Size = UDim2.new(1,0,1,0); hbFill.AnchorPoint = Vector2.new(0,1)
+        hbFill.Position = UDim2.new(0,0,1,0)
+        hbFill.BackgroundColor3 = Color3.fromRGB(0,255,80); hbFill.BorderSizePixel = 0
+        o.BB = bb; o.FR = fr; o.LB = lb; o.HBFrame = hbFrame; o.HBFill = hbFill
+    end
+    ESPO[player] = o
+end
+
+local function KillESP(player)
+    local o = ESPO[player]; if not o then return end
+    if hasDrawing then
+        for _,l in ipairs(o.L or {}) do pcall(l.Remove,l) end
+        if o.T      then pcall(o.T.Remove,     o.T)      end
+        if o.HBbg   then pcall(o.HBbg.Remove,  o.HBbg)   end
+        if o.HBfill then pcall(o.HBfill.Remove, o.HBfill) end
+    else
+        if o.BB then pcall(o.BB.Destroy, o.BB) end
+    end
+    ESPO[player] = nil
+end
+
+local function HideESP(o)
+    if hasDrawing then
+        for _,l in ipairs(o.L or {}) do l.Visible = false end
+        if o.T      then o.T.Visible      = false end
+        if o.HBbg   then o.HBbg.Visible   = false end
+        if o.HBfill then o.HBfill.Visible = false end
+    else
+        if o.BB then o.BB.Enabled = false end
+    end
+end
+
+-- healthbar color: verde (100%) → amarelo (50%) → vermelho (0%)
+local function HealthColor(pct)
+    if pct > 0.5 then
+        return Color3.fromRGB(
+            math.floor(255*(1 - (pct-0.5)*2)),
+            255, 60)
+    else
+        return Color3.fromRGB(
+            255,
+            math.floor(255*(pct*2)), 60)
+    end
+end
+
+-- ══════════════════════════════
+--  AIMLOCK
+-- ══════════════════════════════
+local aimActive = false
+
+local function ScreenCenter()
+    local vp = Camera.ViewportSize
+    return Vector2.new(vp.X/2, vp.Y/2)
+end
+
+local function ScreenDist(player)
+    local char = player.Character
+    if not char then return math.huge end
+    local part = char:FindFirstChild(Cfg.AimPart) or char:FindFirstChild("HumanoidRootPart")
+    if not part then return math.huge end
+    local sc, on = Camera:WorldToViewportPoint(part.Position)
+    if not on then return math.huge end
+    return (Vector2.new(sc.X, sc.Y) - ScreenCenter()).Magnitude
+end
+
+local function FindClosestEnemy()
+    local best, bestDist = nil, Cfg.AimFOV
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LocalPlayer or not IsEnemy(p) then continue end
+        local char = p.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then continue end
+        local d = ScreenDist(p)
+        if d < bestDist then bestDist = d; best = p end
+    end
+    return best
+end
+
+local function UpdateAimlock(dt)
+    if not Cfg.Aim or not aimActive then return end
+    if Cfg.AimTarget then
+        local char = Cfg.AimTarget.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        if not char or not hum or hum.Health <= 0 then Cfg.AimTarget = nil end
+    end
+    if not Cfg.AimTarget then Cfg.AimTarget = FindClosestEnemy() end
+    if not Cfg.AimTarget then return end
+    local char = Cfg.AimTarget.Character
+    if not char then Cfg.AimTarget = nil; return end
+    local part = char:FindFirstChild(Cfg.AimPart) or char:FindFirstChild("HumanoidRootPart")
+    if not part then return end
+    local alpha = 1 - math.exp(-dt / Cfg.AimSmooth)
+    Camera.CFrame = Camera.CFrame:Lerp(CFrame.lookAt(Camera.CFrame.Position, part.Position), alpha)
+end
+
+UserInputService.InputBegan:Connect(function(inp, gpe)
+    if gpe or not Cfg.Aim then return end
+    if inp.UserInputType == Enum.UserInputType.Touch
+    or inp.UserInputType == Enum.UserInputType.MouseButton2 then
+        aimActive = true
+        Cfg.AimTarget = FindClosestEnemy()
+    end
+end)
+UserInputService.InputEnded:Connect(function(inp)
+    if inp.UserInputType == Enum.UserInputType.Touch
+    or inp.UserInputType == Enum.UserInputType.MouseButton2 then
+        aimActive = false; Cfg.AimTarget = nil
+    end
+end)
+
+-- ══════════════════════════════
+--  UPDATE (RenderStepped)
+-- ══════════════════════════════
+local function UpdateESP()
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        local char = player.Character
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not char or not hum or hum.Health <= 0 or not root then
+            local o = ESPO[player]; if o then HideESP(o) end; continue
+        end
+        if not Cfg.ESP or not IsEnemy(player) then
+            local o = ESPO[player]; if o then HideESP(o) end
+            if not Cfg.Hitbox then ResetHitbox(char) end; continue
+        end
+
+        MakeESP(player)
+        local o       = ESPO[player]
+        local visible = OnScreen(root.Position)
+        local isTarget = (Cfg.AimTarget == player and aimActive)
+        local boxColor
+        if isTarget then
+            boxColor = Color3.fromRGB(255,200,0)
+        elseif visible then
+            boxColor = Cfg.GreenColor
+        else
+            boxColor = Cfg.RedColor
+        end
+
+        local hp    = hum.Health
+        local maxHp = hum.MaxHealth
+        local hpPct = maxHp > 0 and math.clamp(hp/maxHp, 0, 1) or 0
+
+        if hasDrawing then
+            local x1,y1,x2,y2 = GetBox2D(char)
+            if not x1 then HideESP(o); continue end
+
+            -- 4 linhas da box
+            local segs = {
+                {Vector2.new(x1,y1), Vector2.new(x2,y1)},
+                {Vector2.new(x1,y2), Vector2.new(x2,y2)},
+                {Vector2.new(x1,y1), Vector2.new(x1,y2)},
+                {Vector2.new(x2,y1), Vector2.new(x2,y2)},
+            }
+            for i,sg in ipairs(segs) do
+                o.L[i].From = sg[1]; o.L[i].To = sg[2]
+                o.L[i].Color = boxColor; o.L[i].Visible = true
+            end
+
+            -- label nome + distância
+            local dist = math.floor((root.Position - Camera.CFrame.Position).Magnitude)
+            o.T.Text     = player.Name.." ["..dist.."m]"
+            o.T.Color    = boxColor
+            o.T.Position = Vector2.new((x1+x2)/2, y1 - 14)
+            o.T.Visible  = true
+
+            -- healthbar (barra vertical à esquerda da box)
+            if Cfg.HealthBar then
+                local barW  = 4
+                local barH  = y2 - y1
+                local fillH = barH * hpPct
+
+                o.HBbg.Position = Vector2.new(x1 - barW - 3, y1)
+                o.HBbg.Size     = Vector2.new(barW, barH)
+                o.HBbg.Visible  = true
+
+                o.HBfill.Position = Vector2.new(x1 - barW - 3, y1 + (barH - fillH))
+                o.HBfill.Size     = Vector2.new(barW, fillH)
+                o.HBfill.Color    = HealthColor(hpPct)
+                o.HBfill.Visible  = true
+            else
+                o.HBbg.Visible   = false
+                o.HBfill.Visible = false
+            end
+        else
+            o.BB.Enabled = true; o.BB.Adornee = root
+            o.FR.BorderColor3 = boxColor; o.LB.Text = player.Name
+            if Cfg.HealthBar and o.HBFill then
+                o.HBFill.Size = UDim2.new(1, 0, hpPct, 0)
+                o.HBFill.Position = UDim2.new(0, 0, 1 - hpPct, 0)
+                o.HBFill.BackgroundColor3 = HealthColor(hpPct)
+                o.HBFrame.Visible = true
+            elseif o.HBFrame then
+                o.HBFrame.Visible = false
+            end
+        end
+
+        if Cfg.Hitbox then ApplyHitbox(char) else ResetHitbox(char) end
+    end
+
+    for p in pairs(ESPO) do
+        if not p or not p.Parent then KillESP(p) end
+    end
+end
+
+Players.PlayerRemoving:Connect(KillESP)
+
+RunService.RenderStepped:Connect(function(dt)
+    UpdateAimlock(dt)
+    UpdateESP()
+end)
+
+-- ══════════════════════════════
+--  GUI — MENU COM ABAS ANIMADAS
+-- ══════════════════════════════
+local SG = Instance.new("ScreenGui")
+SG.Name = "ESPMenu"; SG.ResetOnSpawn = false
+SG.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; SG.Parent = PlayerGui
+
+-- ── Painel raiz ──────────────────────────────
+local PANEL_W = 220
+
+local Root = Instance.new("Frame", SG)
+Root.Size             = UDim2.new(0, PANEL_W, 0, 32)
+Root.Position         = UDim2.new(0, 8, 0, 5)
+Root.BackgroundColor3 = Color3.fromRGB(10, 10, 18)
+Root.BorderSizePixel  = 0
+Root.ClipsDescendants = true
+Instance.new("UICorner", Root).CornerRadius = UDim.new(0, 10)
+local RootStroke = Instance.new("UIStroke", Root)
+RootStroke.Color = Color3.fromRGB(60, 60, 120); RootStroke.Thickness = 1
+
+-- ── Barra de abas (topo) ──────────────────────
+local TabBar = Instance.new("Frame", Root)
+TabBar.Size             = UDim2.new(1, 0, 0, 32)
+TabBar.BackgroundColor3 = Color3.fromRGB(16, 16, 28)
+TabBar.BorderSizePixel  = 0
+
+-- indicador de aba ativa (linha embaixo do botão)
+local TabLine = Instance.new("Frame", TabBar)
+TabLine.Size             = UDim2.new(0, 1, 0, 2)
+TabLine.AnchorPoint      = Vector2.new(0, 1)
+TabLine.Position         = UDim2.new(0, 0, 1, 0)
+TabLine.BackgroundColor3 = Color3.fromRGB(120, 120, 255)
+TabLine.BorderSizePixel  = 0
+
+-- ── Área de conteúdo ──────────────────────────
+local ContentArea = Instance.new("Frame", Root)
+ContentArea.Position         = UDim2.new(0, 0, 0, 32)
+ContentArea.Size             = UDim2.new(1, 0, 0, 800)
+ContentArea.BackgroundTransparency = 1
+ContentArea.BorderSizePixel  = 0
+
+-- ── Arrastar pelo TabBar ──────────────────────
+do
+    local drag, sm, sp
+    TabBar.Active = true
+    TabBar.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then
+            drag = true; sm = i.Position; sp = Root.Position
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 then drag = false end
+    end)
+    UserInputService.InputChanged:Connect(function(i)
+        if drag and i.UserInputType == Enum.UserInputType.MouseMovement then
+            local d = i.Position - sm
+            Root.Position = UDim2.new(sp.X.Scale, sp.X.Offset+d.X, sp.Y.Scale, sp.Y.Offset+d.Y)
+        end
+    end)
+end
+
+-- ══════════════════════════════
+--  HELPERS DE WIDGET
+-- ══════════════════════════════
+local _activeSlider = nil
+UserInputService.InputChanged:Connect(function(i)
+    if not _activeSlider then return end
+    if i.UserInputType == Enum.UserInputType.MouseMovement
+    or i.UserInputType == Enum.UserInputType.Touch then
+        _activeSlider(i.Position.X)
+    end
+end)
+UserInputService.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1
+    or i.UserInputType == Enum.UserInputType.Touch then
+        _activeSlider = nil
+    end
+end)
+
+-- Cria um frame de página dentro do ContentArea
+local function NewPage()
+    local pg = Instance.new("Frame", ContentArea)
+    pg.Size             = UDim2.new(1, 0, 0, 800)
+    pg.BackgroundTransparency = 1
+    pg.BorderSizePixel  = 0
+    pg.Visible          = false
+    local layout = Instance.new("UIListLayout", pg)
+    layout.Padding = UDim.new(0, 4)
+    layout.FillDirection = Enum.FillDirection.Vertical
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    local pad = Instance.new("UIPadding", pg)
+    pad.PaddingTop = UDim.new(0, 6)
+    pad.PaddingLeft = UDim.new(0, 8)
+    pad.PaddingRight = UDim.new(0, 8)
+    return pg
+end
+
+-- Adiciona Toggle numa página
+local function AddToggle(page, txt, def, cb)
+    local row = Instance.new("Frame", page)
+    row.Size             = UDim2.new(1, 0, 0, 24)
+    row.BackgroundTransparency = 1
+
+    local lbl = Instance.new("TextLabel", row)
+    lbl.Size           = UDim2.new(1,-42,1,0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3     = Color3.fromRGB(200,200,230)
+    lbl.Font           = Enum.Font.Gotham; lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.Text = txt
+
+    local b = Instance.new("TextButton", row)
+    b.Size = UDim2.new(0,38,0,20); b.Position = UDim2.new(1,-38,0.5,-10)
+    b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.BorderSizePixel = 0
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0,4)
+
+    local st = def
+    local function R()
+        if st then b.BackgroundColor3=Color3.fromRGB(45,185,85);  b.TextColor3=Color3.new(1,1,1); b.Text="ON"
+        else        b.BackgroundColor3=Color3.fromRGB(165,40,40); b.TextColor3=Color3.new(1,1,1); b.Text="OFF" end
+    end
+    R()
+    b.MouseButton1Click:Connect(function() st=not st; R(); cb(st) end)
+end
+
+-- Adiciona Slider numa página
+local function AddSlider(page, lText, mn, mx, def, stp, cb)
+    local wrap = Instance.new("Frame", page)
+    wrap.Size            = UDim2.new(1,0,0,30)
+    wrap.BackgroundTransparency = 1
+
+    local vl = Instance.new("TextLabel", wrap)
+    vl.Size = UDim2.new(1,0,0,13); vl.BackgroundTransparency = 1
+    vl.TextColor3 = Color3.fromRGB(180,180,220); vl.Font = Enum.Font.Gotham; vl.TextSize = 10
+    vl.TextXAlignment = Enum.TextXAlignment.Left
+    vl.Text = lText..": "..string.format("%.2f", def)
+
+    local tr = Instance.new("Frame", wrap)
+    tr.Size = UDim2.new(1,0,0,12); tr.Position = UDim2.new(0,0,0,15)
+    tr.BackgroundColor3 = Color3.fromRGB(32,32,52); tr.BorderSizePixel = 0; tr.Active = true
+    Instance.new("UICorner", tr).CornerRadius = UDim.new(1,0)
+
+    local fi = Instance.new("Frame", tr)
+    fi.BackgroundColor3 = Color3.fromRGB(85,85,210); fi.BorderSizePixel = 0
+    fi.Size = UDim2.new((def-mn)/(mx-mn),0,1,0)
+    Instance.new("UICorner", fi).CornerRadius = UDim.new(1,0)
+
+    local kn = Instance.new("Frame", tr)
+    kn.Size = UDim2.new(0,12,0,12); kn.AnchorPoint = Vector2.new(0.5,0.5)
+    kn.BackgroundColor3 = Color3.fromRGB(160,160,255); kn.BorderSizePixel = 0
+    kn.Position = UDim2.new((def-mn)/(mx-mn),0,0.5,0)
+    Instance.new("UICorner", kn).CornerRadius = UDim.new(1,0)
+
+    local function Set(px)
+        local siz = tr.AbsoluteSize.X; if siz <= 0 then return end
+        local r = math.clamp((px - tr.AbsolutePosition.X)/siz, 0, 1)
+        local v = math.clamp(math.floor((mn+r*(mx-mn))/stp+0.5)*stp, mn, mx)
+        local p = (v-mn)/(mx-mn)
+        fi.Size = UDim2.new(p,0,1,0); kn.Position = UDim2.new(p,0,0.5,0)
+        vl.Text = lText..": "..string.format("%.2f",v); cb(v)
+    end
+    tr.InputBegan:Connect(function(i)
+        if i.UserInputType==Enum.UserInputType.MouseButton1
+        or i.UserInputType==Enum.UserInputType.Touch then
+            _activeSlider = Set; Set(i.Position.X)
+        end
+    end)
+end
+
+-- Adiciona Selector numa página
+local function AddSel(page, lText, opts, def, cb)
+    local wrap = Instance.new("Frame", page)
+    wrap.Size = UDim2.new(1,0,0,34); wrap.BackgroundTransparency = 1
+
+    local tl = Instance.new("TextLabel", wrap)
+    tl.Size = UDim2.new(1,0,0,13); tl.BackgroundTransparency = 1
+    tl.TextColor3 = Color3.fromRGB(180,180,220); tl.Font = Enum.Font.Gotham; tl.TextSize = 10
+    tl.TextXAlignment = Enum.TextXAlignment.Left; tl.Text = lText
+
+    local row = Instance.new("Frame", wrap)
+    row.Size = UDim2.new(1,0,0,18); row.Position = UDim2.new(0,0,0,15)
+    row.BackgroundTransparency = 1
+
+    local bw = math.floor((PANEL_W-16) / #opts)
+    local bs = {}; local sel = def
+    local function R()
+        for _,b in ipairs(bs) do
+            if b.Text==sel then b.BackgroundColor3=Color3.fromRGB(65,65,185); b.TextColor3=Color3.new(1,1,1)
+            else b.BackgroundColor3=Color3.fromRGB(28,28,48); b.TextColor3=Color3.fromRGB(140,140,190) end
+        end
+    end
+    for i, op in ipairs(opts) do
+        local b = Instance.new("TextButton", row)
+        b.Size = UDim2.new(0,bw-3,1,0); b.Position = UDim2.new(0,(i-1)*bw,0,0)
+        b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.Text = op; b.BorderSizePixel = 0
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0,4)
+        b.MouseButton1Click:Connect(function() sel=op; R(); cb(op) end)
+        table.insert(bs, b)
+    end
+    R()
+end
+
+-- Separador visual
+local function AddDiv(page)
+    local d = Instance.new("Frame", page)
+    d.Size = UDim2.new(1,0,0,1)
+    d.BackgroundColor3 = Color3.fromRGB(40,40,70); d.BorderSizePixel = 0
+end
+
+-- Seção label
+local function AddLabel(page, txt)
+    local l = Instance.new("TextLabel", page)
+    l.Size = UDim2.new(1,0,0,16); l.BackgroundTransparency = 1
+    l.TextColor3 = Color3.fromRGB(130,130,210); l.Font = Enum.Font.GothamBold
+    l.TextSize = 10; l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Text = txt
+end
+
+-- ══════════════════════════════
+--  SISTEMA DE ABAS
+-- ══════════════════════════════
+local TABS      = {}   -- { name, btn, page, height }
+local activeTab = nil
+
+local TAB_NAMES   = { "ESP", "HITBOX", "AIM" }
+local TAB_ICONS   = { "👁", "⊕", "🎯" }
+local tabBtnWidth = math.floor(PANEL_W / #TAB_NAMES)
+
+-- Calcula a altura real de uma página somando os filhos do layout
+local function GetPageHeight(page)
+    local h = 6 -- padding top
+    for _, child in ipairs(page:GetChildren()) do
+        if child:IsA("GuiObject") and child ~= page:FindFirstChildOfClass("UIListLayout")
+        and child ~= page:FindFirstChildOfClass("UIPadding") then
+            h = h + child.AbsoluteSize.Y + 4
+        end
+    end
+    return h + 10
+end
+
+local function OpenTab(idx)
+    if activeTab == idx then
+        -- fecha o painel (toggle)
+        TweenService:Create(Root, TweenInfo.new(0.22, Enum.EasingStyle.Quint), {
+            Size = UDim2.new(0, PANEL_W, 0, 32)
+        }):Play()
+        for _, t in ipairs(TABS) do
+            t.page.Visible = false
+            t.btn.TextColor3 = Color3.fromRGB(140,140,180)
+        end
+        activeTab = nil
+        return
+    end
+    activeTab = idx
+
+    -- atualiza visual dos botões e linha indicadora
+    for i, t in ipairs(TABS) do
+        if i == idx then
+            t.btn.TextColor3 = Color3.fromRGB(220,220,255)
+            TweenService:Create(TabLine, TweenInfo.new(0.15, Enum.EasingStyle.Quint), {
+                Position = UDim2.new(0, (i-1)*tabBtnWidth, 1, 0),
+                Size     = UDim2.new(0, tabBtnWidth, 0, 2),
+            }):Play()
+        else
+            t.btn.TextColor3 = Color3.fromRGB(100,100,140)
+        end
+        t.page.Visible = (i == idx)
+    end
+
+    -- anima abertura do painel para a altura da aba
+    task.defer(function()
+        local h = GetPageHeight(TABS[idx].page)
+        TweenService:Create(Root, TweenInfo.new(0.25, Enum.EasingStyle.Quint), {
+            Size = UDim2.new(0, PANEL_W, 0, 32 + h)
+        }):Play()
+    end)
+end
+
+-- Cria botões de aba e páginas
+for i, name in ipairs(TAB_NAMES) do
+    local btn = Instance.new("TextButton", TabBar)
+    btn.Size             = UDim2.new(0, tabBtnWidth, 1, 0)
+    btn.Position         = UDim2.new(0, (i-1)*tabBtnWidth, 0, 0)
+    btn.BackgroundTransparency = 1
+    btn.Font             = Enum.Font.GothamBold
+    btn.TextSize         = 11
+    btn.Text             = TAB_ICONS[i].." "..name
+    btn.TextColor3       = Color3.fromRGB(100,100,140)
+    btn.BorderSizePixel  = 0
+    btn.MouseButton1Click:Connect(function() OpenTab(i) end)
+
+    local page = NewPage()
+
+    TABS[i] = { name=name, btn=btn, page=page }
+end
+
+-- ══════════════════════════════
+--  CONTEÚDO DAS ABAS
+-- ══════════════════════════════
+
+-- ── ABA 1: ESP ──────────────────────────────
+local pgESP = TABS[1].page
+
+AddToggle(pgESP, "Ativar ESP", Cfg.ESP, function(v)
+    Cfg.ESP = v
+    if not v then for _,o in pairs(ESPO) do HideESP(o) end end
+end)
+AddToggle(pgESP, "Health Bar", Cfg.HealthBar, function(v)
+    Cfg.HealthBar = v
+end)
+AddDiv(pgESP)
+AddToggle(pgESP, "Team Check", Cfg.TeamCheck, function(v)
+    Cfg.TeamCheck = v
+    if not v then
+        Cfg.Enemies = {}
+        for _,p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer then Cfg.Enemies[p.UserId] = true end
+        end
+    end
+end)
+AddLabel(pgESP, "  Box: verde=visível  vermelho=atrás")
+
+-- ── ABA 2: HITBOX ───────────────────────────
+local pgHIT = TABS[2].page
+
+AddToggle(pgHIT, "Ativar Hitbox", Cfg.Hitbox, function(v)
+    Cfg.Hitbox = v
+    if not v then
+        for _,p in ipairs(Players:GetPlayers()) do
+            if p ~= LocalPlayer and p.Character then ResetHitbox(p.Character) end
+        end
+    end
+end)
+AddSlider(pgHIT, "Tamanho", 0.1, 3, Cfg.HitboxSize, 0.05, function(v) Cfg.HitboxSize=v end)
+AddSel(pgHIT, "Forma", {"Square","Round"}, Cfg.HitboxShape, function(v) Cfg.HitboxShape=v end)
+AddDiv(pgHIT)
+AddLabel(pgHIT, "  Partes:")
+AddToggle(pgHIT, "Cabeça",  Cfg.Parts.Head,    function(v) Cfg.Parts.Head=v    end)
+AddToggle(pgHIT, "Pescoço", Cfg.Parts.Neck,    function(v) Cfg.Parts.Neck=v    end)
+AddToggle(pgHIT, "Peito",   Cfg.Parts.Chest,   function(v) Cfg.Parts.Chest=v   end)
+AddToggle(pgHIT, "Ombro",   Cfg.Parts.Shoulder,function(v) Cfg.Parts.Shoulder=v end)
+
+-- ── ABA 3: AIM ──────────────────────────────
+local pgAIM = TABS[3].page
+
+AddToggle(pgAIM, "Ativar Aimlock", Cfg.Aim, function(v)
+    Cfg.Aim = v
+    if not v then aimActive=false; Cfg.AimTarget=nil end
+end)
+AddSlider(pgAIM, "Suavidade", 0.05, 0.5, Cfg.AimSmooth, 0.01, function(v) Cfg.AimSmooth=v end)
+AddSlider(pgAIM, "FOV (px)",  50,   400, Cfg.AimFOV,    10,   function(v) Cfg.AimFOV=v; Cfg.AimTarget=nil end)
+AddSel(pgAIM, "Parte alvo", {"Head","UpperTorso"}, Cfg.AimPart, function(v)
+    Cfg.AimPart=v; Cfg.AimTarget=nil
+end)
+AddLabel(pgAIM, "  Segurar clique direito / touch")
+
+-- ── F4 abre/fecha (abre na aba ESP por padrão) ──
+UserInputService.InputBegan:Connect(function(i, gpe)
+    if gpe then return end
+    if i.KeyCode == Enum.KeyCode.F4 then
+        if activeTab then OpenTab(activeTab)
+        else OpenTab(1) end
+    end
+end)
+
+print("[ESP+AIM] Pronto! F4 ou clique nas abas ESP / HITBOX / AIM")
